@@ -47,6 +47,7 @@ func WithChooser(chooser iter.Seq[[]int]) func(*pNonGenericFields) {
 func WithNumberOfWorkers(n uint) func(*pNonGenericFields) {
 	return func(p *pNonGenericFields) {
 		p.numberOfWorkers = n
+		p.numberOfWorkersSet = true
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"iter"
 	"math/rand"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -57,6 +58,7 @@ type (
 		timeLimit            time.Duration        // Time limit for the algorithm
 		chooser              iter.Seq[[]int]      // Chooses a random subset of points
 		numberOfWorkers      uint                 // Number of workers to use for parallel processing
+		numberOfWorkersSet   bool                 // Whether the user chose numberOfWorkers
 		doConsensusSetFit    bool                 // Whether to fit the model to the consensus set
 		localRand            *rand.Rand           // useful for overrides in tests
 	}
@@ -72,10 +74,7 @@ func (p *problem[R, M]) shouldTerminate(iterationCount uint) bool {
 		return false
 	}
 
-	if iterationCount < p.maxIterations {
-		return true
-	}
-	return false
+	return iterationCount >= p.maxIterations
 }
 
 func selectSubset[R internal.Number](set [][]R, subset [][]R, indeces []int) {
@@ -150,9 +149,12 @@ func (p *problem[R, M]) modelFit(model CopyableModel[R, M]) error {
 	jobs := make(chan []int, p.numberOfWorkers)
 	results := make(chan workerResult, p.numberOfWorkers)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	var ctx context.Context
+	var cancel context.CancelFunc
 	if p.terminationCondition&TimeLimit != 0 {
 		ctx, cancel = context.WithTimeout(context.Background(), p.timeLimit)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
 	}
 	defer cancel()
 
@@ -163,8 +165,16 @@ func (p *problem[R, M]) modelFit(model CopyableModel[R, M]) error {
 	}
 
 	iterationCount := uint(0)
+produce:
 	for hypotheticalInliersIndeces := range p.chooser {
-		jobs <- hypotheticalInliersIndeces
+		// Copy the indices: a chooser may reuse its slice between yields,
+		// and the workers keep the indices of their best hypothesis
+		select {
+		case jobs <- slices.Clone(hypotheticalInliersIndeces):
+		case <-ctx.Done():
+			// Workers stop receiving once the time limit is reached
+			break produce
+		}
 		iterationCount++
 
 		if p.shouldTerminate(iterationCount) {
@@ -183,6 +193,11 @@ func (p *problem[R, M]) modelFit(model CopyableModel[R, M]) error {
 			bestHypothesisScore = result.score
 			bestHypothesisIndeces = result.indeces
 		}
+	}
+
+	// No hypothesis was evaluated, or none reached the minimum number of inliers
+	if bestHypothesisIndeces == nil || bestHypothesisScore < p.minInliers {
+		return ErrNoConsensus
 	}
 
 	// Fit the model to the best hypothesis
@@ -205,7 +220,11 @@ func (p *problem[R, M]) modelFit(model CopyableModel[R, M]) error {
 		}
 	}
 
-	// Fit the model to consensus set
+	// Fit the model to consensus set. Keep the best hypothesis' fit if the
+	// consensus set is too small to fit (e.g. a non-deterministic model)
+	if uint(len(consensusSet)) < model.MinimalFitpoints() {
+		return nil
+	}
 	model.Fit(consensusSet)
 	return nil
 }
@@ -241,16 +260,10 @@ func (p *problem[R, M]) validateParams() error {
 	if p.numberOfWorkers == 0 {
 		return ErrNumWorkersZero
 	}
-	if p.terminationCondition == MaxIterations && p.maxIterations == 0 {
+	if p.terminationCondition&MaxIterations != 0 && p.maxIterations == 0 {
 		return ErrMaxIterationsZero
 	}
 	return nil
-}
-
-var pkgRand *rand.Rand
-
-func init() {
-	pkgRand = rand.New(rand.NewSource(time.Now().UnixNano()))
 }
 
 func getDefaultProblem[R internal.Number, M Model[R]](data [][]R, model M) *problem[R, M] {
@@ -259,11 +272,9 @@ func getDefaultProblem[R internal.Number, M Model[R]](data [][]R, model M) *prob
 	p.maxIterations = 1000
 	p.minInliers = model.MinimalFitpoints()
 	p.numberOfWorkers = uint(runtime.GOMAXPROCS(0))
-	p.chooser = defaultChooser(uint(len(data)), p.minInliers)
 	p.data = data
 	p.model = model
 	p.doConsensusSetFit = true
-	p.localRand = pkgRand
 	return p
 }
 
@@ -272,12 +283,23 @@ func ModelFit[R internal.Number, M Model[R]](data [][]R, model M, options ...any
 	p := getDefaultProblem(data, model)
 	applyOptions(p, options...)
 
+	// Can't use type-assertions in structs so we wrap in any()
+	copier, isCopier := any(model).(CopyableModel[R, M])
+	if !isCopier && !p.numberOfWorkersSet {
+		// Without Copy() the model can't be shared between workers
+		p.numberOfWorkers = 1
+	}
+
 	if err := p.validateParams(); err != nil {
 		return fmt.Errorf("invalid parameters: %w", err)
 	}
 
-	// Can't use type-assertions in structs so we wrap in any()
-	if copier, ok := any(model).(CopyableModel[R, M]); ok {
+	if p.chooser == nil {
+		// Built after the options so that it uses WithRand's generator
+		p.chooser = randomChooser(uint(len(data)), p.minInliers, p.localRand)
+	}
+
+	if isCopier {
 		return p.modelFit(copier)
 	}
 

@@ -3,27 +3,49 @@ package ransac
 import (
 	"iter"
 	"math/rand"
-
-	"gonum.org/v1/gonum/stat/combin"
+	"slices"
 )
 
-func defaultChooser(N, K uint) iter.Seq[[]int] {
-	return RandomGonumChooser(N, K)
+// RandomGonumChooser yields uniformly random combinations of K distinct
+// indices out of N, each sorted in ascending order.
+// Note that it may yield the same combination multiple times.
+// It uses math/rand's global generator. The name is kept for compatibility.
+func RandomGonumChooser(N, K uint) iter.Seq[[]int] {
+	return randomChooser(N, K, nil)
 }
 
-// RandomGonumChooser generates random combinations of N choose K
-// using gonum's combin.IndexToCombination function with a random index
-// Note that it may yield the same combination multiple times
-func RandomGonumChooser(N, K uint) iter.Seq[[]int] {
+// randomChooser is RandomGonumChooser drawing from r, or from math/rand's
+// global generator when r is nil
+func randomChooser(N, K uint, r *rand.Rand) iter.Seq[[]int] {
+	intn := rand.Intn
+	if r != nil {
+		intn = r.Intn
+	}
 	return func(yield func([]int) bool) {
+		if K > N {
+			return
+		}
 		for {
-
-			result := make([]int, K)
-			combin.IndexToCombination(result, rand.Intn(int(N)), int(N), int(K))
-
-			if !yield(result) {
+			if !yield(randomCombination(int(N), int(K), intn)) {
 				return
 			}
 		}
 	}
+}
+
+// randomCombination picks k distinct indices in [0, n) uniformly at random
+// using Robert Floyd's sampling algorithm
+func randomCombination(n, k int, intn func(int) int) []int {
+	result := make([]int, 0, k)
+	chosen := make(map[int]struct{}, k)
+	for j := n - k; j < n; j++ {
+		t := intn(j + 1)
+		if _, ok := chosen[t]; ok {
+			t = j
+		}
+		chosen[t] = struct{}{}
+		result = append(result, t)
+	}
+	slices.Sort(result)
+	return result
 }
